@@ -1,46 +1,55 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
-import 'package:permission_handler/permission_handler.dart';
-import 'dart:convert';
 import 'dart:async';
 
+import 'bbb_ble_service.dart';
+
 void main() {
-  runApp(MyApp());
+  runApp(const MyApp());
 }
 
 class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'BBB Controller',
       theme: ThemeData(primarySwatch: Colors.blue),
-      home: BBBController(),
+      home: const BBBController(),
     );
   }
 }
 
 class BBBController extends StatefulWidget {
+  const BBBController({super.key});
+
   @override
-  _BBBControllerState createState() => _BBBControllerState();
+  BBBControllerState createState() => BBBControllerState();
 }
 
-class _BBBControllerState extends State<BBBController> {
-  // BLE Variables
-  BluetoothDevice? connectedDevice;
-  BluetoothCharacteristic? rxCharacteristic;
+class BBBControllerState extends State<BBBController> {
+  final BbbBleService _ble = BbbBleService();
+  StreamSubscription<BluetoothAdapterState>? _adapterStateSubscription;
+  StreamSubscription<List<BbbScanResult>>? _scanSubscription;
+  StreamSubscription<String>? _responseSubscription;
+  StreamSubscription<BluetoothConnectionState>? _connectionSubscription;
+
   bool isScanning = false;
   bool isConnected = false;
+  bool isConnecting = false;
   List<BluetoothDevice> devicesList = [];
   double pwmValue = 0;
-  
-  // Bluetooth adapter state
+  double turnValue = 0;
+  Map<String, int> deviceRSSIMap = {};
+  String rssiValue = '';
+
   BluetoothAdapterState _adapterState = BluetoothAdapterState.unknown;
-  StreamSubscription<BluetoothAdapterState>? _adapterStateSubscription;
   bool _isBluetoothReady = false;
 
-  // Your BBB UUIDs
-  final String SERVICE_UUID = '6E400001-B5A3-F393-E0A9-E50E24DCCA9E';
-  final String RX_UUID = '6E400002-B5A3-F393-E0A9-E50E24DCCA9E';
+  int _mtu = 23; // Default BLE MTU
+  String lastResponse = '';
+  List<String> responseHistory = [];
 
   @override
   void initState() {
@@ -50,296 +59,245 @@ class _BBBControllerState extends State<BBBController> {
 
   @override
   void dispose() {
+    debugPrint('🗑️ Disposing widget...');
     _adapterStateSubscription?.cancel();
+    _scanSubscription?.cancel();
+    _responseSubscription?.cancel();
+    _connectionSubscription?.cancel();
+    _ble.dispose();
     super.dispose();
   }
 
-Future<void> _initBluetooth() async {
-  print('🔵 Initializing Bluetooth...');
-  
-  // Request permissions first
-  await _requestPermissions();
-  
-  // For iOS/iPadOS, we need to handle the state differently
-  if (Theme.of(context).platform == TargetPlatform.iOS) {
-    print('📱 iOS/iPadOS detected - using iOS-specific Bluetooth initialization');
-    await _initBluetoothIOS();
-  } else {
-    await _initBluetoothAndroid();
-  }
-}
+  Future<void> _initBluetooth() async {
+    debugPrint('🔵 Initializing Bluetooth...');
+    await _ble.requestPermissions();
 
-Future<void> _initBluetoothIOS() async {
-  // iOS-specific initialization
-  _adapterStateSubscription = FlutterBluePlus.adapterState.listen((state) {
-    print('🔵 Bluetooth adapter state changed: $state');
-    setState(() {
-      _adapterState = state;
-      _isBluetoothReady = (state == BluetoothAdapterState.on);
-    });
-  });
-
-  // On iOS, we need to check current state and potentially trigger a scan to activate Bluetooth
-  try {
-    // Get the current state
-    BluetoothAdapterState currentState = await FlutterBluePlus.adapterState.first;
-    print('📱 Current Bluetooth state: $currentState');
-    
-    setState(() {
-      _adapterState = currentState;
-    });
-
-    // If Bluetooth is off or unknown, try to start a brief scan to activate it
-    if (currentState != BluetoothAdapterState.on) {
-      print('🔄 Attempting to activate Bluetooth...');
-      
-      // Try to start and immediately stop a scan (this often activates Bluetooth on iOS)
-      try {
-        await FlutterBluePlus.startScan(timeout: Duration(seconds: 1));
-        await Future.delayed(Duration(milliseconds: 100));
-        await FlutterBluePlus.stopScan();
-      } catch (e) {
-        print('⚠️ Scan activation attempt: $e');
-      }
-      
-      // Wait a bit for state to update
-      await Future.delayed(Duration(seconds: 2));
-      
-      // Check state again
-      currentState = await FlutterBluePlus.adapterState.first;
-      print('📱 Bluetooth state after activation attempt: $currentState');
-    }
-    
-    setState(() {
-      _adapterState = currentState;
-      _isBluetoothReady = (currentState == BluetoothAdapterState.on);
-    });
-    
-  } catch (e) {
-    print('❌ iOS Bluetooth initialization error: $e');
-  }
-}
-
-Future<void> _initBluetoothAndroid() async {
-  // Original Android implementation
-  _adapterStateSubscription = FlutterBluePlus.adapterState.listen((state) {
-    print('🔵 Bluetooth adapter state changed: $state');
-    setState(() {
-      _adapterState = state;
-      _isBluetoothReady = (state == BluetoothAdapterState.on);
-    });
-  });
-
-  try {
-    await FlutterBluePlus.adapterState
-        .firstWhere((state) => state != BluetoothAdapterState.unknown)
-        .timeout(
-          Duration(seconds: 5),
-          onTimeout: () {
-            print('⚠️ Timeout waiting for Bluetooth state');
-            return _adapterState;
-          },
-        );
-  } catch (e) {
-    print('❌ Android Bluetooth initialization error: $e');
-  }
-}
-
-  Future<void> _requestPermissions() async {
-    print('📋 Requesting Bluetooth permissions...');
-    await Permission.bluetooth.request();
-    await Permission.bluetoothScan.request();
-    await Permission.bluetoothConnect.request();
-    print('✅ Permissions requested');
-  }
-
-Future<void> scanForDevices() async {
-  print('🔍 scanForDevices called');
-  print('   _adapterState: $_adapterState');
-  print('   _isBluetoothReady: $_isBluetoothReady');
-  
-  // Special handling for iOS when state is unknown
-  if (Theme.of(context).platform == TargetPlatform.iOS && 
-      _adapterState == BluetoothAdapterState.unknown) {
-    print('📱 iOS with unknown state - attempting to proceed with scan');
-    // We'll try to scan anyway as iOS sometimes reports unknown but Bluetooth works
-  }
-  else if (!_isBluetoothReady) {
-    // ... rest of your existing code for non-ready state
-  }
-
-  // Continue with scanning...
-  setState(() {
-    isScanning = true;
-    devicesList.clear();
-  });
-
-  try {
-    print('🔍 Starting BLE scan...');
-    
-    // For iOS, we might need to handle permission prompts during scan
-    FlutterBluePlus.startScan(timeout: Duration(seconds: 4));
-
-    FlutterBluePlus.scanResults.listen((results) {
-      for (ScanResult result in results) {
-        if (result.device.name.isNotEmpty && 
-            result.device.name.contains('BBB')) {
-          if (!devicesList.contains(result.device)) {
-            print('✅ Found BBB device: ${result.device.name}');
-            setState(() {
-              devicesList.add(result.device);
-            });
-          }
-        }
-      }
-    });
-
-    await Future.delayed(Duration(seconds: 4));
-    await FlutterBluePlus.stopScan();
-    
-    // ... rest of your existing scan code
-  } catch (e) {
-    print('❌ Scan error: $e');
-    // ... error handling
-  } finally {
-    setState(() => isScanning = false);
-  }
-}
-
-  Future<void> connectToDevice(BluetoothDevice device) async {
-    try {
-      print('🔵 Attempting to connect to: ${device.name}');
-      
-      await device.connect(
-        timeout: const Duration(seconds: 15),
-        autoConnect: false,
-      );
-      
-      print('✅ Connected to device: ${device.name}');
-      
+    _adapterStateSubscription = _ble.adapterState.listen((state) {
+      if (!mounted) return;
+      debugPrint('🔵 Bluetooth adapter state changed: $state');
       setState(() {
-        connectedDevice = device;
-        isConnected = true;
+        _adapterState = state;
+        _isBluetoothReady = (state == BluetoothAdapterState.on);
+      });
+    });
+
+    _scanSubscription = _ble.scanResults.listen((results) {
+      if (!mounted) return;
+      setState(() {
+        devicesList = results.map((result) => result.device).toSet().toList();
+        for (final result in results) {
+          deviceRSSIMap[result.device.remoteId.toString()] = result.rssi;
+        }
+      });
+    });
+
+    _responseSubscription = _ble.responses.listen((response) {
+      if (!mounted) return;
+      setState(() {
+        lastResponse = response;
+        responseHistory.insert(
+          0,
+          '${DateTime.now().toString().substring(11, 19)}: $response',
+        );
+        if (responseHistory.length > 10) {
+          responseHistory.removeLast();
+        }
+        if (lastResponse.startsWith('RSSI') && lastResponse.contains(': ')) {
+          rssiValue = lastResponse.split(': ')[1];
+        }
       });
 
-      // Discover services
-      print('🔍 Discovering services...');
-      List<BluetoothService> services = await device.discoverServices();
-      print('📋 Found ${services.length} services');
-      
-      bool serviceFound = false;
-      bool characteristicFound = false;
-      
-      for (BluetoothService service in services) {
-        print('🔧 Service UUID: ${service.uuid.toString().toUpperCase()}');
-        
-        if (service.uuid.toString().toUpperCase() == SERVICE_UUID.toUpperCase()) {
-          print('✅ Found target service!');
-          serviceFound = true;
-          
-          for (BluetoothCharacteristic characteristic in service.characteristics) {
-            print('🔍 Characteristic UUID: ${characteristic.uuid.toString().toUpperCase()}');
-            
-            if (characteristic.uuid.toString().toUpperCase() == RX_UUID.toUpperCase()) {
-              rxCharacteristic = characteristic;
-              characteristicFound = true;
-              print('✅ Found RX characteristic!');
-              
-              // Check characteristic properties
-              print('📊 Characteristic properties:');
-              print('   Write: ${characteristic.properties.write}');
-              print('   WriteWithoutResponse: ${characteristic.properties.writeWithoutResponse}');
-              print('   Read: ${characteristic.properties.read}');
-              print('   Notify: ${characteristic.properties.notify}');
-              
-              break;
-            }
-          }
-        }
-      }
-      
-      if (!serviceFound) {
-        print('❌ Target service not found');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('BBB: $response, RSSI: $rssiValue'),
+          duration: const Duration(seconds: 2),
+          backgroundColor: Colors.green[700],
+        ),
+      );
+    });
+
+    _connectionSubscription = _ble.connectionState.listen((state) {
+      if (!mounted) return;
+      if (state == BluetoothConnectionState.disconnected &&
+          !_ble.isDisconnecting &&
+          isConnected) {
+        _resetState();
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('❌ BBB service not found. Check UUIDs.')),
+          const SnackBar(
+            content: Text('⚠️ Device disconnected unexpectedly'),
+            backgroundColor: Colors.orange,
+          ),
         );
-      } else if (!characteristicFound) {
-        print('❌ RX characteristic not found');
+      }
+    });
+
+    if (!mounted) return;
+    if (Theme.of(context).platform == TargetPlatform.iOS) {
+      await _initBluetoothIOS();
+    }
+  }
+
+  Future<void> _initBluetoothIOS() async {
+    debugPrint('📱 iOS/iPadOS Bluetooth initialization');
+    try {
+      await Future.delayed(const Duration(seconds: 2));
+    } catch (e) {
+      debugPrint('❌ iOS Bluetooth init error: $e');
+    }
+  }
+
+  Future<void> scanForDevices() async {
+    if (isScanning) return;
+
+    setState(() {
+      isScanning = true;
+      devicesList.clear();
+      deviceRSSIMap.clear();
+    });
+
+    try {
+      await _ble.scanForDevices();
+
+      if (!mounted) return;
+
+      if (devicesList.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('❌ RX characteristic not found')),
+          const SnackBar(
+            content: Text(
+                'No Auto BBB devices found. Ensure device is on and nearby.'),
+            duration: Duration(seconds: 3),
+          ),
         );
       } else {
-        print('🎉 Ready to send commands!');
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('🎉 Connected and ready!')),
+          SnackBar(
+            content: Text('Found ${devicesList.length} Auto BBB device(s)'),
+            duration: const Duration(seconds: 2),
+          ),
         );
       }
-      
     } catch (e) {
-      print('❌ Connection error: $e');
-      setState(() {
-        isConnected = false;
-        connectedDevice = null;
-        rxCharacteristic = null;
-      });
+      debugPrint('❌ Scan error: $e');
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('❌ Connection failed: $e')),
+        SnackBar(content: Text('Scan failed: $e')),
       );
+    } finally {
+      setState(() => isScanning = false);
+    }
+  }
+
+  Future<void> connectToDevice(BluetoothDevice device) async {
+    if (isConnecting) return;
+
+    setState(() => isConnecting = true);
+    try {
+      await _ble.connect(device);
+      if (!mounted) return;
+      setState(() {
+        isConnected = true;
+        isConnecting = false;
+        _mtu = _ble.mtu;
+      });
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('🎉 Connected! RX:✓ TX:✓'),
+          backgroundColor: Colors.green,
+        ),
+      );
+    } on BbbBleException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('❌ $error')),
+      );
+      setState(() => isConnecting = false);
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Connection failed: $error')),
+      );
+      setState(() => isConnecting = false);
     }
   }
 
   Future<void> sendCommand(String command) async {
-    print('🔴 DEBUG: sendCommand called with: $command');
-    print('🔴 DEBUG: isConnected = $isConnected');
-    print('🔴 DEBUG: rxCharacteristic = $rxCharacteristic');
-    
-    if (!isConnected) {
-      print('❌ Not connected to device');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('❌ Not connected to BBB')),
-      );
-      return;
-    }
-    
-    if (rxCharacteristic == null) {
-      print('❌ RX Characteristic not found');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('❌ Bluetooth characteristic not ready')),
-      );
-      return;
-    }
-    
     try {
-      List<int> bytes = utf8.encode(command);
-      print('🔵 Sending bytes: $bytes');
-      
-      await rxCharacteristic!.write(bytes, withoutResponse: false);
-      print('✅ Successfully sent: $command');
-      
+      await _ble.sendCommand(command);
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('✅ Sent: $command')),
+        SnackBar(
+          content: Text('✅ Sent: $command'),
+          duration: const Duration(seconds: 1),
+        ),
       );
-    } catch (e) {
-      print('❌ Send error: $e');
+    } on BbbBleException catch (error) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('❌ Send failed: $e')),
+        SnackBar(content: Text('❌ $error')),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('❌ Send failed: $error')),
       );
     }
+  }
+
+  Future<void> _disconnect() async {
+    setState(() {
+      isConnected = false;
+      isConnecting = false;
+    });
+    await _ble.disconnect();
+    _resetState();
+  }
+
+  void _resetState() {
+    debugPrint('🔄 Resetting connection state...');
+
+    if (mounted) {
+      setState(() {
+        isConnected = false;
+        isConnecting = false;
+        pwmValue = 0;
+        turnValue = 0;
+        // Don't clear devicesList - keep scan results for reconnection
+        // devicesList.clear();
+        lastResponse = '';
+        responseHistory.clear();
+      });
+    }
+    debugPrint('✅ State reset complete');
+  }
+
+  String _getRSSIStrength(int rssi) {
+    if (rssi >= -50) return '📶 Excellent';
+    if (rssi >= -60) return '📶 Very Good';
+    if (rssi >= -70) return '📡 Good';
+    if (rssi >= -80) return '📡 Fair';
+    if (rssi >= -90) return '📉 Weak';
+    return '⚠️ Very Weak';
+  }
+
+  Color _getRSSIColor(int rssi) {
+    if (rssi >= -50) return Colors.green;
+    if (rssi >= -60) return Colors.lightGreen;
+    if (rssi >= -70) return Colors.blue;
+    if (rssi >= -80) return Colors.orange;
+    if (rssi >= -90) return Colors.deepOrange;
+    return Colors.red;
   }
 
   String _getBluetoothStateMessage() {
     switch (_adapterState) {
       case BluetoothAdapterState.on:
-        return 'Bluetooth is ON';
+        return 'Bluetooth is ON - Ready to scan';
       case BluetoothAdapterState.off:
         return 'Bluetooth is OFF - Please enable in Settings';
-      case BluetoothAdapterState.unavailable:
-        return 'Bluetooth unavailable on this device';
-      case BluetoothAdapterState.unauthorized:
-        return 'Bluetooth permission denied';
       case BluetoothAdapterState.unknown:
+        return 'Bluetooth Initializing...';
       default:
-        return 'Initializing Bluetooth...';
+        return 'Bluetooth Status';
     }
   }
 
@@ -348,10 +306,7 @@ Future<void> scanForDevices() async {
       case BluetoothAdapterState.on:
         return Colors.green[100]!;
       case BluetoothAdapterState.off:
-      case BluetoothAdapterState.unavailable:
-      case BluetoothAdapterState.unauthorized:
         return Colors.orange[100]!;
-      case BluetoothAdapterState.unknown:
       default:
         return Colors.blue[100]!;
     }
@@ -361,17 +316,25 @@ Future<void> scanForDevices() async {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('BBB Controller'),
+        title: const Text('Auto BBB Controller'),
         backgroundColor: Colors.blue,
+        actions: [
+          if (isConnected)
+            IconButton(
+              icon: const Icon(Icons.bluetooth_disabled),
+              onPressed: _disconnect,
+              tooltip: 'Disconnect',
+            ),
+        ],
       ),
       body: Padding(
-        padding: EdgeInsets.all(16.0),
+        padding: const EdgeInsets.all(16.0),
         child: Column(
           children: [
             // Bluetooth Status Banner
             Container(
-              padding: EdgeInsets.all(16),
-              margin: EdgeInsets.only(bottom: 16),
+              padding: const EdgeInsets.all(16),
+              margin: const EdgeInsets.only(bottom: 16),
               decoration: BoxDecoration(
                 color: _getBluetoothStateColor(),
                 borderRadius: BorderRadius.circular(8),
@@ -379,136 +342,359 @@ Future<void> scanForDevices() async {
               child: Row(
                 children: [
                   Icon(
-                    _isBluetoothReady 
-                        ? Icons.bluetooth 
+                    _isBluetoothReady
+                        ? Icons.bluetooth
                         : Icons.bluetooth_disabled,
                     color: _isBluetoothReady ? Colors.green : Colors.orange,
                   ),
-                  SizedBox(width: 8),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       _getBluetoothStateMessage(),
-                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+                      style: const TextStyle(
+                          fontSize: 14, fontWeight: FontWeight.bold),
                     ),
                   ),
                 ],
               ),
             ),
-            
+
             // Connection Status
             Container(
-              padding: EdgeInsets.all(16),
+              padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
-                color: isConnected ? Colors.green[100] : Colors.red[100],
+                color: isConnected
+                    ? Colors.green[100]
+                    : (isConnecting ? Colors.orange[100] : Colors.red[100]),
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Row(
                 children: [
                   Icon(
-                    isConnected ? Icons.bluetooth_connected : Icons.bluetooth_disabled,
-                    color: isConnected ? Colors.green : Colors.red,
+                    isConnected
+                        ? Icons.bluetooth_connected
+                        : (isConnecting
+                            ? Icons.bluetooth_searching
+                            : Icons.bluetooth_disabled),
+                    color: isConnected
+                        ? Colors.green
+                        : (isConnecting ? Colors.orange : Colors.red),
                   ),
-                  SizedBox(width: 8),
-                  Text(
-                    isConnected ? 'Connected to BBB' : 'Not Connected',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      isConnected
+                          ? 'Connected (MTU: $_mtu) RSSI: $rssiValue dBm'
+                          : (isConnecting ? 'Connecting...' : 'Not Connected'),
+                      style: const TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.bold),
+                    ),
                   ),
                 ],
               ),
             ),
-            
-            SizedBox(height: 20),
-            
+
+            const SizedBox(height: 20),
+
             // Scan Button
-            if (!isConnected) ...[
+            if (!isConnected && !isConnecting) ...[
               ElevatedButton(
-                onPressed: (isScanning || !_isBluetoothReady) ? null : scanForDevices,
-                child: Text(isScanning ? 'Scanning...' : 'Scan for BBB'),
-              ),
-              
-              if (!_isBluetoothReady && _adapterState != BluetoothAdapterState.on)
-                Padding(
-                  padding: EdgeInsets.only(top: 8),
-                  child: Text(
-                    'Waiting for Bluetooth...',
-                    style: TextStyle(fontSize: 12, color: Colors.grey),
-                  ),
+                onPressed: isScanning ? null : scanForDevices,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (isScanning)
+                      const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    const SizedBox(width: 8),
+                    Text(isScanning ? 'Scanning...' : 'Scan for Auto BBB'),
+                  ],
                 ),
-              
-              // Device List
+              ),
               if (devicesList.isNotEmpty)
-                Container(
-                  height: 100,
-                  margin: EdgeInsets.only(top: 16),
-                  child: ListView.builder(
-                    itemCount: devicesList.length,
-                    itemBuilder: (context, index) {
-                      return ListTile(
-                        title: Text(devicesList[index].name),
-                        subtitle: Text(devicesList[index].id.toString()),
-                        trailing: Icon(Icons.chevron_right),
-                        onTap: () => connectToDevice(devicesList[index]),
-                      );
-                    },
+                Expanded(
+                  child: Container(
+                    margin: const EdgeInsets.only(top: 16),
+                    child: Column(
+                      children: [
+                        const Text(
+                          'Found Auto BBB Devices:',
+                          style: TextStyle(
+                              fontSize: 16, fontWeight: FontWeight.bold),
+                        ),
+                        const SizedBox(height: 8),
+                        Expanded(
+                          child: ListView.builder(
+                            itemCount: devicesList.length,
+                            itemBuilder: (context, index) {
+                              final device = devicesList[index];
+                              final rssi =
+                                  deviceRSSIMap[device.remoteId.toString()] ??
+                                      0;
+
+                              return Card(
+                                margin: const EdgeInsets.symmetric(vertical: 4),
+                                child: ListTile(
+                                  leading: const Icon(Icons.bluetooth,
+                                      color: Colors.blue),
+                                  title: Text(
+                                    device.platformName.isEmpty
+                                        ? 'Auto BBB Device'
+                                        : device.platformName,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.bold),
+                                  ),
+                                  subtitle: Text(
+                                    'RSSI: $rssi dBm ${_getRSSIStrength(rssi)}',
+                                    style: TextStyle(
+                                      color: _getRSSIColor(rssi),
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  trailing: isConnecting
+                                      ? const CircularProgressIndicator()
+                                      : const Icon(Icons.chevron_right,
+                                          color: Colors.blue),
+                                  onTap: () => connectToDevice(device),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
             ],
-            
+
             // Control Buttons (only show when connected)
             if (isConnected) ...[
-              Text('LED Control', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-              SizedBox(height: 10),
-              
+              // Display last response from BBB
+              if (lastResponse.isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  margin: const EdgeInsets.only(bottom: 16),
+                  decoration: BoxDecoration(
+                    color: Colors.green[50],
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.green),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.message, color: Colors.green),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'BBB: $lastResponse',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.green[900],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+
+              const SizedBox(height: 10),
+              const Text('Auto BBB Motor Control',
+                  style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.blue)),
+              const SizedBox(height: 20),
+
+              const SizedBox(height: 30),
+
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: [
                   ElevatedButton(
-                    onPressed: () => sendCommand("turn_left 2"),
-                    child: Text('Turn Left'),
-                    style: ElevatedButton.styleFrom(backgroundColor: Colors.green),
+                    onPressed: () => sendCommand("illumination 1"),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.green,
+                      foregroundColor: Colors.white,
+                    ),
+                    child: const Text('LAMPS',
+                        style: TextStyle(fontWeight: FontWeight.bold)),
                   ),
                   ElevatedButton(
                     onPressed: () => sendCommand("status"),
-                    child: Text('STATUS'),
-                    style: ElevatedButton.styleFrom(backgroundColor: Colors.blue),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color.fromARGB(255, 0, 30, 255),
+                      foregroundColor: Colors.white,
+                    ),
+                    child: const Text('STATUS'),
                   ),
                 ],
               ),
-              
-              SizedBox(height: 20),
-              
-              ElevatedButton(
-                onPressed: () => sendCommand("ping"),
-                child: Text('PING BBB'),
-                style: ElevatedButton.styleFrom(backgroundColor: Colors.orange),
-              ),
-              
-              SizedBox(height: 20),
-              
-              Text('Forward: ${pwmValue.round()}%', 
-                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-              Slider(
-                value: pwmValue,
-                min: 0,
-                max: 100,
-                divisions: 100,
-                onChanged: (value) {
-                  setState(() => pwmValue = value);
-                  sendCommand("forward ${value.round()}");
-                },
-              ),
-              
-              SizedBox(height: 20),
-              
-              ElevatedButton(
-                onPressed: () => sendCommand("turn_right 5"),
-                child: Text('RIGHT PWM'),
-                style: ElevatedButton.styleFrom(backgroundColor: const Color.fromARGB(255, 192, 143, 201)),
+
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  Column(
+                    mainAxisAlignment: MainAxisAlignment.spaceAround,
+                    children: [
+                      Text('Acceleration: ${pwmValue.round()}%',
+                          style: const TextStyle(
+                              fontSize: 16, fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 10, width: 5),
+                      VerticalSlider(
+                        value: pwmValue,
+                        min: 0,
+                        max: 100,
+                        quarterTurns: 3,
+                        thickness: 30,
+                        onChanged: (value) {
+                          setState(() => pwmValue = value);
+                          if (value < 50) {
+                            sendCommand("reverse");
+                          } else if (value >= 50) {
+                            sendCommand("forward ${value.round()}");
+                          }
+                        },
+                        onChangeEnd: (value) {
+                          double zeroValue = 50;
+                          setState(() => pwmValue = zeroValue);
+                          value = 0;
+                          sendCommand("forward ${value.round()}");
+                          debugPrint('Stop on $value');
+                        },
+                        activeColor: Colors.blue,
+                      ),
+                    ],
+                  ),
+                  Column(
+                    mainAxisAlignment: MainAxisAlignment.spaceAround,
+                    children: [
+                      Text('Turning: ${turnValue.round()}%',
+                          style: const TextStyle(
+                              fontSize: 16, fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 10, width: 5),
+                      VerticalSlider(
+                        value: turnValue,
+                        min: 0,
+                        max: 100,
+                        quarterTurns: 0,
+                        thickness: 30,
+                        onChanged: (value) {
+                          setState(() => turnValue = value);
+                          if (value < 50) {
+                            sendCommand(
+                                "turn_left ${(50 - value.round()) * 2}");
+                          } else if (value > 50) {
+                            sendCommand(
+                                "turn_right ${(value.round() - 50) * 2}");
+                          } else {
+                            sendCommand("turn_dummy");
+                          }
+                        },
+                        onChangeEnd: (value) {
+                          double zeroValue = 50;
+                          setState(() => turnValue = zeroValue);
+                          sendCommand("turn_end");
+                          debugPrint('Ended change on $turnValue');
+                        },
+                        activeColor: Colors.blue,
+                      ),
+                      const SizedBox(height: 10),
+                      Text('${pwmValue.round()}%'),
+                    ],
+                  ),
+                ],
               ),
             ],
           ],
         ),
       ),
     );
+  }
+}
+
+class VerticalSlider extends StatelessWidget {
+  final double value;
+  final double min;
+  final double max;
+  final int divisions;
+  final int quarterTurns;
+  final ValueChanged<double> onChanged;
+  final ValueChanged<double>? onChangeEnd;
+  final double thickness;
+  final Color activeColor;
+  final Color inactiveColor;
+
+  const VerticalSlider({
+    super.key,
+    required this.value,
+    required this.onChanged,
+    this.onChangeEnd,
+    this.min = 0.0,
+    this.max = 100.0,
+    this.divisions = 100,
+    this.quarterTurns = 0,
+    this.thickness = 100.0,
+    this.activeColor = Colors.blue,
+    this.inactiveColor = Colors.grey,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: thickness + 100, // Extra space for thumb
+      height: 200,
+      child: RotatedBox(
+        quarterTurns: quarterTurns,
+        child: SliderTheme(
+          data: SliderTheme.of(context).copyWith(
+            trackHeight: thickness,
+            trackShape: _CustomTrackShape(thickness: thickness),
+            thumbShape: RoundSliderThumbShape(
+              enabledThumbRadius: thickness / 2 + 5,
+            ),
+            overlayShape: RoundSliderOverlayShape(
+              overlayRadius: thickness / 2 + 10,
+            ),
+            activeTrackColor: activeColor,
+            inactiveTrackColor: inactiveColor,
+            thumbColor: activeColor,
+          ),
+          child: Slider(
+            value: value,
+            min: min,
+            max: max,
+            divisions: divisions,
+            onChanged: onChanged,
+            onChangeEnd: onChangeEnd,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// Custom track shape for better control
+class _CustomTrackShape extends RoundedRectSliderTrackShape {
+  final double thickness;
+
+  _CustomTrackShape({required this.thickness});
+
+  @override
+  Rect getPreferredRect({
+    required RenderBox parentBox,
+    Offset offset = Offset.zero,
+    required SliderThemeData sliderTheme,
+    bool isEnabled = false,
+    bool isDiscrete = false,
+  }) {
+    final double trackHeight = thickness;
+    final double trackLeft = offset.dx;
+    final double trackTop =
+        offset.dy + (parentBox.size.height - trackHeight) / 2;
+    final double trackWidth = parentBox.size.width;
+    return Rect.fromLTWH(trackLeft, trackTop, trackWidth, trackHeight);
   }
 }
