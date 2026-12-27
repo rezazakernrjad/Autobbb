@@ -29,6 +29,18 @@ UART_SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e'
 UART_RX_CHAR_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'  # Write (commands from phone)
 UART_TX_CHAR_UUID = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'  # Notify (data to phone)
 
+# Command specification: {cmd: {"value_required": bool, "min": float, "max": float}}
+_COMMAND_SPEC = {
+    "car_status":    {"value_required": False},
+    "status":        {"value_required": False},
+    "turn_end":      {"value_required": False},
+    "reverse":       {"value_required": False},
+    "brake":         {"value_required": False},
+    "forward":       {"value_required": True,  "min": 0,   "max": 100},
+    "illumination":  {"value_required": True,  "min": 0,   "max": 100},
+    "turn_left":     {"value_required": True,  "min": 0,   "max": 100},
+    "turn_right":    {"value_required": True,  "min": 0,   "max": 100},
+}
 
 class Application(dbus.service.Object):
     """GATT Application - manages services"""
@@ -349,65 +361,93 @@ class BLEServer:
             self.command_callback(command)
 
     def _handle_command(self, command):
-        """Process commands from iPad"""
+        """Process commands from iPad with strict validation."""
         try:
             parts = command.split()
             if not parts:
                 return "ERROR: Empty command"
-            
+
             cmd = parts[0].lower()
-            value = float(parts[1]) if len(parts) > 1 else 0
+
+            # Unknown command
+            if cmd not in _COMMAND_SPEC:
+                return f"ERROR: Unknown command '{cmd}'"
+
+            spec = _COMMAND_SPEC[cmd]
+
+            # Value handling
+            if len(parts) > 1:
+                try:
+                    value = float(parts[1])
+                except ValueError:
+                    return f"ERROR: Invalid value '{parts[1]}' for command '{cmd}'"
+            elif spec["value_required"]:
+                return f"ERROR: Command '{cmd}' requires a value (e.g. '{cmd} 50')"
+            else:
+                value = 0
+
+            # Range checking
+            if "min" in spec and value < spec["min"]:
+                return f"ERROR: Value {value} below minimum {spec['min']} for '{cmd}'"
+            if "max" in spec and value > spec["max"]:
+                return f"ERROR: Value {value} above maximum {spec['max']} for '{cmd}'"
+
             print(f"Command: '{cmd}', Value: {value}")
 
-            # Motor control commands
+            # Execute
             if cmd == "car_status":
-                return f"✓ CAR IS READY"
-            
+                return "✓ CAR IS READY"
+
             elif cmd == "illumination":
-                print(f"Setting illumination to {value}")
-                self.lamps_control(20, value)
+                if self.lamps_control:
+                    self.lamps_control(20, value)
                 self.illumination_level = value
                 return f"✓ Illumination effect {value}"
-            
+
             elif cmd == "turn_left":
-                self.turn_left(value)
+                if self.turn_left:
+                    self.turn_left(value)
                 self.turn_angle = value
                 return f"✓ turn left {value}"
-            
+
             elif cmd == "turn_right":
-                self.turn_right(value)
+                if self.turn_right:
+                    self.turn_right(value)
                 self.turn_angle = value
                 return f"✓ turn right {value}"
-            
+
             elif cmd == "turn_end":
-                self.turn_end()
+                if self.turn_end:
+                    self.turn_end()
                 return "✓ turn end"
-            
+
             elif cmd == "forward":
-                self.move_forward(value)
+                if self.move_forward:
+                    self.move_forward(value)
                 self.motor_speed = value
+                self.direction = "forward"
                 return f"✓ forward {value}"
-            
+
             elif cmd == "reverse":
-                self.move_reverse()
+                if self.move_reverse:
+                    self.move_reverse()
+                self.direction = "reverse"
                 return "✓ reverse"
-            
+
             elif cmd == "brake":
-                self.brake_movement()
+                if self.brake_movement:
+                    self.brake_movement()
                 return "✓ brake"
-            
-            # Status query
+
             elif cmd == "status":
                 return f"Motor:{self.motor_speed} Turn:{self.turn_angle} Illum:{self.illumination_level}"
-            
-            else:
-                return f"ERROR: Unknown command '{cmd}'"
-                
+
         except Exception as e:
+            # Keep a safety net for unexpected hardware/dbus errors
             error_msg = f"ERROR: {str(e)}"
             print(f"❌ Command error: {error_msg}")
             return error_msg
-        
+    
     def _emergency_stop(self):
         """Emergency stop - immediately halt all motion"""
         print("🛑 EMERGENCY STOP")
