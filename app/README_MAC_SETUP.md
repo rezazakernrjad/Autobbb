@@ -102,7 +102,6 @@ flutter create test_app
 
 **Option 1: Use updated version (try this first)**
 ```bash
-flutter clean
 flutter pub get
 flutter pub deps
 ```
@@ -119,7 +118,6 @@ flutter pub get
 **Option 3: Force regenerate iOS files**
 ```bash
 rm -rf ios/
-flutter create --platforms=ios .
 flutter clean
 flutter pub get
 ```

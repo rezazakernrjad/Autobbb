@@ -135,6 +135,21 @@ class BBBControllerState extends State<BBBController> {
     if (Theme.of(context).platform == TargetPlatform.iOS) {
       await _initBluetoothIOS();
     }
+
+    // Fallback: on macOS the adapter state stream may stay at `unknown`
+    // even though Bluetooth is functional. Mark it ready after a short
+    // delay so initialization completes instead of staying stuck.
+    if (!mounted) return;
+    if (!_isBluetoothReady) {
+      await Future<void>.delayed(const Duration(seconds: 3));
+      if (!mounted) return;
+      if (!_isBluetoothReady && _adapterState != BluetoothAdapterState.off) {
+        debugPrint('🔵 Bluetooth initialization fallback: marking ready');
+        setState(() {
+          _isBluetoothReady = true;
+        });
+      }
+    }
   }
 
   Future<void> _initBluetoothIOS() async {
@@ -148,6 +163,17 @@ class BBBControllerState extends State<BBBController> {
 
   Future<void> scanForDevices() async {
     if (isScanning) return;
+
+    if (!_isBluetoothReady) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Bluetooth is still initializing. Please wait a moment.'),
+          duration: Duration(seconds: 3),
+        ),
+      );
+      return;
+    }
 
     setState(() {
       isScanning = true;
@@ -289,6 +315,9 @@ class BBBControllerState extends State<BBBController> {
   }
 
   String _getBluetoothStateMessage() {
+    if (_isBluetoothReady) {
+      return 'BlueTooth Intioilization Done';
+    }
     switch (_adapterState) {
       case BluetoothAdapterState.on:
         return 'Bluetooth is ON - Ready to scan';

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 
@@ -63,10 +64,16 @@ class BbbBleService {
 
   Future<void> requestPermissions() async {
     debugPrint('Requesting Bluetooth permissions...');
-    await Permission.bluetooth.request();
-    await Permission.bluetoothScan.request();
-    await Permission.bluetoothConnect.request();
-    await Permission.locationWhenInUse.request();
+    try {
+      await Permission.bluetooth.request();
+      await Permission.bluetoothScan.request();
+      await Permission.bluetoothConnect.request();
+      await Permission.locationWhenInUse.request();
+    } on MissingPluginException {
+      // permission_handler has no platform implementation on macOS;
+      // Bluetooth permissions are declared via Info.plist entitlements instead.
+      debugPrint('⚠️ permission_handler not available on this platform');
+    }
   }
 
   Future<void> scanForDevices(
@@ -211,13 +218,14 @@ class BbbBleService {
           throw const BbbBleException('RX characteristic not found');
         }
 
+        _isConnected = true;
+
         if (txFound) {
           await _subscribeToResponses();
         } else {
           debugPrint('TX characteristic not found - no responses from BBB');
         }
 
-        _isConnected = true;
         await Future<void>.delayed(const Duration(milliseconds: 500));
         return;
       } catch (error) {
